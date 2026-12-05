@@ -1,7 +1,7 @@
 {
     "name": "yaknet/yacaptcha",
     "description": "Official PHP SDK for YakNet yaCaptcha (Altcha-based) & WAF integration.",
-    "version": "1.6.1",
+    "version": "1.6.2",
     "type": "library",
     "license": "MIT",
     "minimum-stability": "stable",
@@ -27,7 +27,8 @@
     },
     "require-dev": {
         "phpunit/phpunit": "^10.5",
-        "phpstan/phpstan": "^2.2"
+        "phpstan/phpstan": "^2.2",
+        "phpstan/phpstan-deprecation-rules": "^2.0"
     },
     "autoload": {
         "psr-4": {

@@ -6,6 +6,72 @@ namespace YakNet\YaCaptcha;
 
 class YaCaptcha
 {
+    /**
+     * @var array<string, array{domains: list<string>, prefixes: list<string>}>
+     */
+    private const BOT_DEFINITIONS = [
+        'google' => [
+            'domains'  => ['.googlebot.com', '.google.com'],
+            'prefixes' => ['66.249.', '2001:4860:4801:'],
+        ],
+        'bing' => [
+            'domains'  => ['.search.msn.com', '.bing.com'],
+            'prefixes' => ['40.77.', '157.55.', '207.46.', '52.167.'],
+        ],
+        'yandex' => [
+            'domains'  => ['.yandex.ru', '.yandex.net', '.yandex.com'],
+            'prefixes' => ['5.255.', '77.88.', '87.250.', '95.108.', '141.8.', '178.154.', '213.180.', '2a02:6b8:'],
+        ],
+        'duckduckgo' => [
+            'domains'  => ['.duckduckgo.com'],
+            'prefixes' => [],
+        ],
+        'apple' => [
+            'domains'  => ['.applebot.apple.com'],
+            'prefixes' => ['17.'],
+        ],
+        'baidu' => [
+            'domains'  => ['.baidu.com', '.baidu.jp'],
+            'prefixes' => [],
+        ],
+        'yahoo' => [
+            'domains'  => ['.crawl.yahoo.net'],
+            'prefixes' => [],
+        ],
+        'qwant' => [
+            'domains'  => ['.qwant.com'],
+            'prefixes' => [],
+        ],
+    ];
+
+    /**
+     * @var array<string, string>
+     */
+    private const PATTERN_TO_BOT = [
+        'googlebot'             => 'google',
+        'google-inspectiontool' => 'google',
+        'google-extended'       => 'google',
+        'adsbot-google'         => 'google',
+        'mediapartners-google'  => 'google',
+        'bingbot'               => 'bing',
+        'msnbot'                => 'bing',
+        'bingpreview'           => 'bing',
+        'adidxbot'              => 'bing',
+        'yandexbot'             => 'yandex',
+        'yandexmobilebot'       => 'yandex',
+        'yandexdirect'          => 'yandex',
+        'yandexmetrika'         => 'yandex',
+        'yandeximages'          => 'yandex',
+        'yandexvideo'           => 'yandex',
+        'duckduckbot'           => 'duckduckgo',
+        'applebot'              => 'apple',
+        'baiduspider'           => 'baidu',
+        'slurp'                 => 'yahoo',
+        'qwantify'              => 'qwant',
+    ];
+
+    private const BOT_UA_REGEX = '/googlebot|google-inspectiontool|google-extended|adsbot-google|mediapartners-google|bingbot|msnbot|bingpreview|adidxbot|yandexbot|yandexmobilebot|yandexdirect|yandexmetrika|yandeximages|yandexvideo|duckduckbot|applebot|baiduspider|slurp|qwantify/i';
+
     private string $clientId;
     private string $clientSecret;
     private string $baseUrl;
@@ -16,6 +82,13 @@ class YaCaptcha
     private ?array $mockResponse = null;
 
     private ?string $lastError = null;
+
+    private ?\CurlHandle $curlHandle = null;
+
+    /**
+     * @var array<string, bool> In-request cache for bot verification results
+     */
+    private array $botVerificationCache = [];
 
     public function getLastError(): ?string
     {
@@ -39,22 +112,28 @@ class YaCaptcha
     {
         $this->lastError = null;
 
-        if (empty($payload)) {
+        if ($payload === '') {
             $this->lastError = 'Boş payload';
             return false;
         }
 
         // Testler için mock mekanizması
         if ($this->mockResponse !== null) {
-            return isset($this->mockResponse['success']) && $this->mockResponse['success'] === true;
+            $success = isset($this->mockResponse['success']) && $this->mockResponse['success'] === true;
+            if (!$success) {
+                $this->lastError = isset($this->mockResponse['error']) && is_string($this->mockResponse['error'])
+                    ? $this->mockResponse['error']
+                    : 'Doğrulama reddedildi';
+            }
+            return $success;
         }
 
         $url = $this->baseUrl . '/api/yacaptcha/verify';
-        
+
         $postData = json_encode([
-            'client_id' => $this->clientId,
+            'client_id'     => $this->clientId,
             'client_secret' => $this->clientSecret,
-            'payload' => $payload,
+            'payload'       => $payload,
         ]);
 
         if ($postData === false) {
@@ -62,80 +141,71 @@ class YaCaptcha
             return false;
         }
 
-        $response = false;
-        $httpCode = 0;
-        $curlError = '';
+        $curlResult = $this->executeCurlRequest($url, [
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $postData,
+            CURLOPT_HTTPHEADER     => [
+                'Content-Type: application/json',
+                'Accept: application/json',
+                'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 YakNet-SDK/1.6',
+            ],
+            CURLOPT_CONNECTTIMEOUT => 6,
+            CURLOPT_TIMEOUT        => 12,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS      => 5,
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => 0,
+        ]);
 
-        if (function_exists('curl_init')) {
-            $ch = curl_init($url);
-            if ($ch !== false) {
-                curl_setopt_array($ch, [
-                    CURLOPT_RETURNTRANSFER => true,
-                    CURLOPT_POST           => true,
-                    CURLOPT_POSTFIELDS     => $postData,
-                    CURLOPT_HTTPHEADER     => [
-                        'Content-Type: application/json',
-                        'Accept: application/json',
-                        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 YakNet-SDK/1.5',
-                    ],
-                    CURLOPT_CONNECTTIMEOUT => 6,
-                    CURLOPT_TIMEOUT        => 12,
-                    CURLOPT_FOLLOWLOCATION => true,
-                    CURLOPT_MAXREDIRS      => 5,
-                    CURLOPT_SSL_VERIFYPEER => false,
-                    CURLOPT_SSL_VERIFYHOST => 0,
-                ]);
+        $response = $curlResult['response'];
+        $httpCode = $curlResult['httpCode'];
+        $curlError = $curlResult['error'];
 
-                $response = curl_exec($ch);
-                $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                $curlError = curl_error($ch);
-
-                if (PHP_VERSION_ID < 80500) {
-                    curl_close($ch);
-                }
-            }
-        }
-
-        // Fallback: cURL başarısız olursa file_get_contents ile dene
+        // Fallback: cURL başarısız olursa PHP stream context ile dene
         if (($response === false || $httpCode !== 200) && ini_get('allow_url_fopen')) {
             $context = stream_context_create([
                 'http' => [
-                    'method'  => 'POST',
-                    'header'  => "Content-Type: application/json\r\n" .
-                                 "Accept: application/json\r\n" .
-                                 "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n",
-                    'content' => $postData,
-                    'timeout' => 12,
+                    'method'        => 'POST',
+                    'header'        => "Content-Type: application/json\r\n" .
+                                       "Accept: application/json\r\n" .
+                                       "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n",
+                    'content'       => $postData,
+                    'timeout'       => 12,
                     'ignore_errors' => true,
                 ],
                 'ssl' => [
-                    'verify_peer' => false,
+                    'verify_peer'      => false,
                     'verify_peer_name' => false,
                 ],
             ]);
 
-            $fgcResponse = @file_get_contents($url, false, $context);
-            if ($fgcResponse !== false) {
-                $response = $fgcResponse;
-                /** @var list<string> $headers */
-                $headers = function_exists('http_get_last_response_headers')
-                    ? (http_get_last_response_headers() ?? [])
-                    : ($GLOBALS['http_response_header'] ?? []);
-                foreach ($headers as $headerLine) {
-                    if (preg_match('/^HTTP\/\S+\s+(\d+)/', $headerLine, $matches)) {
-                        $httpCode = (int) $matches[1];
+            $stream = @fopen($url, 'rb', false, $context);
+            if ($stream !== false) {
+                $streamBody = stream_get_contents($stream);
+                $meta = stream_get_meta_data($stream);
+                fclose($stream);
+
+                if ($streamBody !== false) {
+                    $response = $streamBody;
+                    $wrapperData = $meta['wrapper_data'] ?? [];
+                    if (is_array($wrapperData)) {
+                        foreach ($wrapperData as $headerLine) {
+                            if (is_string($headerLine) && preg_match('/^HTTP\/\S+\s+(\d+)/', $headerLine, $matches)) {
+                                $httpCode = (int) $matches[1];
+                            }
+                        }
                     }
                 }
             }
         }
 
         if ($response === false || $httpCode !== 200) {
-            $this->lastError = 'API Bağlantı Hatası: HTTP ' . $httpCode . ($curlError ? ' (' . $curlError . ')' : '');
+            $this->lastError = 'API Bağlantı Hatası: HTTP ' . $httpCode . ($curlError !== '' ? ' (' . $curlError . ')' : '');
             return false;
         }
 
         /** @var array<string, mixed>|null $data */
-        $data = json_decode((string) $response, true);
+        $data = json_decode($response, true);
         
         if (!is_array($data)) {
             $this->lastError = 'Geçersiz API yanıtı';
@@ -166,7 +236,7 @@ class YaCaptcha
             unset($attributes['max_number']);
         }
 
-        if (empty($challengeUrl)) {
+        if ($challengeUrl === '') {
             // MEB ve kurumsal güvenlik duvarı engellerini aşmak için yerel ters proxy'yi (same-origin) önceliklendir
             if (PHP_SAPI !== 'cli') {
                 $challengeUrl = '/?yak_captcha_challenge=1';
@@ -189,15 +259,15 @@ class YaCaptcha
         ];
 
         $mergedAttributes = array_merge($defaultAttributes, $attributes);
-        
-        $htmlAttributes = [];
+
+        $htmlAttributes = '';
         foreach ($mergedAttributes as $key => $value) {
             $valStr = is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
-            $htmlAttributes[] = htmlspecialchars($key) . '="' . htmlspecialchars($valStr) . '"';
+            $htmlAttributes .= ' ' . htmlspecialchars($key) . '="' . htmlspecialchars($valStr) . '"';
         }
 
         $cleanTagName = htmlspecialchars($tagName);
-        return '<' . $cleanTagName . ' ' . implode(' ', $htmlAttributes) . '></' . $cleanTagName . '>';
+        return '<' . $cleanTagName . $htmlAttributes . '></' . $cleanTagName . '>';
     }
 
     /**
@@ -208,10 +278,10 @@ class YaCaptcha
      */
     public function getScriptTag(string $cdnUrl = ''): string
     {
-        if (empty($cdnUrl)) {
+        if ($cdnUrl === '') {
             $rawDocRoot = $_SERVER['DOCUMENT_ROOT'] ?? '';
             $docRoot = is_string($rawDocRoot) ? $rawDocRoot : '';
-            if ($docRoot !== '' && file_exists($docRoot . '/assets/js/yacaptcha.js')) {
+            if ($docRoot !== '' && is_file($docRoot . '/assets/js/yacaptcha.js')) {
                 $cdnUrl = '/assets/js/yacaptcha.js';
             } else {
                 $cdnUrl = 'https://cdnjs.yakhub.com.tr/ajax/libs/yacaptcha/yacaptcha.js';
@@ -231,11 +301,7 @@ class YaCaptcha
     public function isLegitimateSearchBot(?string $ip = null, ?string $userAgent = null): bool
     {
         if ($ip === null) {
-            $rawIp = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
-            $ip = is_string($rawIp) ? $rawIp : '0.0.0.0';
-            if (str_contains($ip, ',')) {
-                $ip = trim(explode(',', $ip)[0]);
-            }
+            $ip = $this->resolveClientIp();
         }
 
         if ($userAgent === null) {
@@ -247,101 +313,53 @@ class YaCaptcha
             return false;
         }
 
-        /** @var array<string, array{patterns: list<string>, domains: list<string>, prefixes: list<string>}> $botDefinitions */
-        $botDefinitions = [
-            'google' => [
-                'patterns' => ['googlebot', 'google-inspectiontool', 'google-extended', 'adsbot-google', 'mediapartners-google'],
-                'domains'  => ['.googlebot.com', '.google.com'],
-                'prefixes' => ['66.249.', '2001:4860:4801:'],
-            ],
-            'bing' => [
-                'patterns' => ['bingbot', 'msnbot', 'bingpreview', 'adidxbot'],
-                'domains'  => ['.search.msn.com', '.bing.com'],
-                'prefixes' => ['40.77.', '157.55.', '207.46.', '52.167.'],
-            ],
-            'yandex' => [
-                'patterns' => ['yandexbot', 'yandexmobilebot', 'yandexdirect', 'yandexmetrika', 'yandeximages', 'yandexvideo'],
-                'domains'  => ['.yandex.ru', '.yandex.net', '.yandex.com'],
-                'prefixes' => ['5.255.', '77.88.', '87.250.', '95.108.', '141.8.', '178.154.', '213.180.', '2a02:6b8:'],
-            ],
-            'duckduckgo' => [
-                'patterns' => ['duckduckbot'],
-                'domains'  => ['.duckduckgo.com'],
-                'prefixes' => [],
-            ],
-            'apple' => [
-                'patterns' => ['applebot'],
-                'domains'  => ['.applebot.apple.com'],
-                'prefixes' => ['17.'],
-            ],
-            'baidu' => [
-                'patterns' => ['baiduspider'],
-                'domains'  => ['.baidu.com', '.baidu.jp'],
-                'prefixes' => [],
-            ],
-            'yahoo' => [
-                'patterns' => ['slurp'],
-                'domains'  => ['.crawl.yahoo.net'],
-                'prefixes' => [],
-            ],
-            'qwant' => [
-                'patterns' => ['qwantify'],
-                'domains'  => ['.qwant.com'],
-                'prefixes' => [],
-            ],
-        ];
-
-        $lowerUa = strtolower($userAgent);
-        /** @var array{patterns: list<string>, domains: list<string>, prefixes: list<string>}|null $matchedBot */
-        $matchedBot = null;
-
-        foreach ($botDefinitions as $config) {
-            foreach ($config['patterns'] as $pattern) {
-                if (str_contains($lowerUa, $pattern)) {
-                    $matchedBot = $config;
-                    break 2;
-                }
-            }
+        if (preg_match(self::BOT_UA_REGEX, $userAgent, $uaMatches) !== 1) {
+            return false;
         }
 
-        if ($matchedBot === null) {
+        $botKey = self::PATTERN_TO_BOT[strtolower($uaMatches[0])] ?? null;
+        if ($botKey === null) {
             return false;
         }
 
         // Yerel test ortamları ve loopback IP'leri için
-        if ($ip === '127.0.0.1' || $ip === '::1' || str_starts_with($ip, '192.168.') || str_starts_with($ip, '10.') || str_starts_with($ip, '172.16.')) {
+        if ($this->isPrivateOrLoopbackIp($ip)) {
             return true;
         }
 
-        // Önbellek kontrolü (aynı bot IP'si için tekrar eden isteklerde DNS yükünü önler)
-        $cacheDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'yaknet_waf_bot_cache';
-        $cacheFile = $cacheDir . DIRECTORY_SEPARATOR . md5($ip . '_' . $lowerUa) . '.cache';
-        if (file_exists($cacheFile)) {
-            $cachedContent = @file_get_contents($cacheFile);
-            if ($cachedContent !== false && (time() - (int) $cachedContent) < 86400) {
+        $matchedBot = self::BOT_DEFINITIONS[$botKey];
+
+        // Resmi IPv6 ve IPv4 veri merkezi blokları kontrolü (DNS ve disk I/O gerektirmez)
+        $lowerIp = strtolower($ip);
+        foreach ($matchedBot['prefixes'] as $prefix) {
+            if (str_starts_with($lowerIp, $prefix)) {
                 return true;
             }
         }
 
-        // Resmi IPv6 ve IPv4 veri merkezi blokları kontrolü (Windows IPv6 PTR kısıtlamalarını aşmak için)
-        $lowerIp = strtolower($ip);
-        foreach ($matchedBot['prefixes'] as $prefix) {
-            if (str_starts_with($lowerIp, $prefix)) {
-                if (!is_dir($cacheDir)) {
-                    @mkdir($cacheDir, 0755, true);
-                }
-                @file_put_contents($cacheFile, (string) time());
-                return true;
-            }
+        // İstek içi bellek önbelleği (aynı istekte tekrar DNS sorgusunu önler)
+        $memoryKey = $ip . "\0" . $botKey;
+        if (isset($this->botVerificationCache[$memoryKey])) {
+            return $this->botVerificationCache[$memoryKey];
+        }
+
+        // Disk önbellek kontrolü (aynı bot IP'si için tekrar eden isteklerde DNS yükünü önler)
+        $cacheDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'yaknet_waf_bot_cache';
+        $cacheFile = $cacheDir . DIRECTORY_SEPARATOR . md5($ip . '_' . $botKey) . '.cache';
+        $cachedContent = @file_get_contents($cacheFile);
+        if ($cachedContent !== false && (time() - (int) $cachedContent) < 86400) {
+            $this->botVerificationCache[$memoryKey] = true;
+            return true;
         }
 
         // 1. Aşama: Ters DNS Sorgusu (IP -> Hostname)
         $hostname = @gethostbyaddr($ip);
         if ($hostname === false || $hostname === $ip) {
+            $this->botVerificationCache[$memoryKey] = false;
             return false;
         }
 
-        $lowerHostname = strtolower($hostname);
+        $lowerHostname = rtrim(strtolower($hostname), '.');
         $domainValid = false;
         foreach ($matchedBot['domains'] as $allowedDomain) {
             if (str_ends_with($lowerHostname, $allowedDomain)) {
@@ -351,16 +369,18 @@ class YaCaptcha
         }
 
         if (!$domainValid) {
+            $this->botVerificationCache[$memoryKey] = false;
             return false;
         }
 
         // 2. Aşama: İleri DNS Sorgusu (Hostname -> IP)
-        $resolvedIp = @gethostbyname($hostname);
-        if ($resolvedIp !== $ip) {
+        if (!$this->verifyBotForwardDns($lowerHostname, $ip)) {
+            $this->botVerificationCache[$memoryKey] = false;
             return false;
         }
 
-        // Doğrulanmış botu önbelleğe yaz
+        // Doğrulanmış botu bellek ve disk önbelleğine yaz
+        $this->botVerificationCache[$memoryKey] = true;
         if (!is_dir($cacheDir)) {
             @mkdir($cacheDir, 0755, true);
         }
@@ -381,12 +401,7 @@ class YaCaptcha
             return $this->mockResponse;
         }
 
-        $rawIp = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
-        $ip = is_string($rawIp) ? $rawIp : '0.0.0.0';
-        if (str_contains($ip, ',')) {
-            $ip = trim(explode(',', $ip)[0]);
-        }
-
+        $ip = $this->resolveClientIp();
         $userAgent = is_string($_SERVER['HTTP_USER_AGENT'] ?? null) ? $_SERVER['HTTP_USER_AGENT'] : '';
         $uri = is_string($_SERVER['REQUEST_URI'] ?? null) ? $_SERVER['REQUEST_URI'] : '';
         $method = is_string($_SERVER['REQUEST_METHOD'] ?? null) ? $_SERVER['REQUEST_METHOD'] : 'GET';
@@ -415,13 +430,7 @@ class YaCaptcha
             return ['action' => 'allow', 'threat_score' => 0, 'detected_threats' => []];
         }
 
-        $ch = curl_init($url);
-        if ($ch === false) {
-            return ['action' => 'allow', 'threat_score' => 0, 'detected_threats' => []];
-        }
-
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
+        $curlResult = $this->executeCurlRequest($url, [
             CURLOPT_POST           => true,
             CURLOPT_POSTFIELDS     => $postData,
             CURLOPT_HTTPHEADER     => [
@@ -435,16 +444,12 @@ class YaCaptcha
             CURLOPT_SSL_VERIFYHOST => 0,
         ]);
 
-        /** @var string|bool $response */
-        $response = curl_exec($ch);
-        curl_close($ch);
-
-        if (!is_string($response)) {
+        if ($curlResult['response'] === false) {
             return ['action' => 'allow', 'threat_score' => 0, 'detected_threats' => []];
         }
 
         /** @var array<string, mixed>|null $data */
-        $data = json_decode($response, true);
+        $data = json_decode($curlResult['response'], true);
         if (!is_array($data)) {
             return ['action' => 'allow', 'threat_score' => 0, 'detected_threats' => []];
         }
@@ -462,11 +467,7 @@ class YaCaptcha
      */
     public function autoProtect(string $siteName = 'Korunan Web Sitesi', array $customParams = []): array
     {
-        $rawIp = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
-        $ip = is_string($rawIp) ? $rawIp : '0.0.0.0';
-        if (str_contains($ip, ',')) {
-            $ip = trim(explode(',', $ip)[0]);
-        }
+        $ip = $this->resolveClientIp();
         $clearanceToken = md5($this->clientId . '_' . $ip);
 
         $rawUa = $_SERVER['HTTP_USER_AGENT'] ?? null;
@@ -579,14 +580,13 @@ class YaCaptcha
      */
     public function renderChallengePage(string $siteName = 'Korunan Web Sitesi', string $targetUrl = ''): string
     {
-        if (empty($targetUrl)) {
+        if ($targetUrl === '') {
             $rawUri = $_SERVER['REQUEST_URI'] ?? '/';
             $targetUrl = is_string($rawUri) ? $rawUri : '/';
         }
 
         $rayId = strtoupper(bin2hex(random_bytes(8)));
-        $rawIp = $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
-        $clientIp = htmlspecialchars(is_string($rawIp) ? $rawIp : '0.0.0.0');
+        $clientIp = htmlspecialchars($this->resolveClientIp());
         $cleanSiteName = htmlspecialchars($siteName);
         $cleanTargetUrl = htmlspecialchars($targetUrl);
 
@@ -809,32 +809,18 @@ HTML;
             $url .= '&max_number=' . (int) $_GET['max_number'];
         }
 
-        $ch = curl_init($url);
-        if ($ch === false) {
-            return json_encode(['error' => 'cURL init failed']) ?: '{}';
-        }
-
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
+        $curlResult = $this->executeCurlRequest($url, [
             CURLOPT_CONNECTTIMEOUT => 4,
             CURLOPT_TIMEOUT        => 8,
             CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_SSL_VERIFYHOST => 0,
         ]);
 
-        /** @var string|bool $response */
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-
-        if (PHP_VERSION_ID < 80500) {
-            curl_close($ch);
-        }
-
-        if ($response === false || $httpCode !== 200) {
+        if ($curlResult['response'] === false || $curlResult['httpCode'] !== 200) {
             return json_encode(['error' => 'Challenge could not be fetched from auth server']) ?: '{}';
         }
 
-        return (string) $response;
+        return $curlResult['response'];
     }
 
     /**
@@ -846,5 +832,98 @@ HTML;
     public function setMockResponse(array $response): void
     {
         $this->mockResponse = $response;
+    }
+
+    /**
+     * İstekten istemci IP adresini öncelik sırasıyla çözer.
+     */
+    private function resolveClientIp(): string
+    {
+        $rawIp = $_SERVER['HTTP_CF_CONNECTING_IP'] ?? $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
+        $ip = is_string($rawIp) ? $rawIp : '0.0.0.0';
+        $commaPos = strpos($ip, ',');
+        if ($commaPos !== false) {
+            $ip = trim(substr($ip, 0, $commaPos));
+        }
+
+        return $ip;
+    }
+
+    private function isPrivateOrLoopbackIp(string $ip): bool
+    {
+        if ($ip === '127.0.0.1' || $ip === '::1' || str_starts_with($ip, '192.168.') || str_starts_with($ip, '10.')) {
+            return true;
+        }
+
+        if (str_starts_with($ip, '172.') && strlen($ip) >= 7 && $ip[6] === '.') {
+            $secondOctet = (int) substr($ip, 4, 2);
+            return $secondOctet >= 16 && $secondOctet <= 31;
+        }
+
+        return false;
+    }
+
+    private function verifyBotForwardDns(string $hostname, string $ip): bool
+    {
+        if (str_contains($ip, ':')) {
+            $targetPacked = @inet_pton($ip);
+            if ($targetPacked === false) {
+                return false;
+            }
+            $records = @dns_get_record($hostname, DNS_AAAA);
+            if (!is_array($records)) {
+                return false;
+            }
+            foreach ($records as $record) {
+                if (isset($record['ipv6']) && is_string($record['ipv6'])) {
+                    $packed = @inet_pton($record['ipv6']);
+                    if ($packed !== false && $packed === $targetPacked) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        $resolvedIps = @gethostbynamel($hostname);
+        return $resolvedIps !== false && in_array($ip, $resolvedIps, true);
+    }
+
+    /**
+     * Kalıcı cURL tutamacını yeniden kullanarak HTTP isteği gerçekleştirir.
+     *
+     * @param array<int, mixed> $options
+     * @return array{response: string|false, httpCode: int, error: string}
+     */
+    private function executeCurlRequest(string $url, array $options): array
+    {
+        if (!function_exists('curl_init')) {
+            return ['response' => false, 'httpCode' => 0, 'error' => 'cURL extension unavailable'];
+        }
+
+        if ($this->curlHandle === null) {
+            $handle = curl_init();
+            if ($handle === false) {
+                return ['response' => false, 'httpCode' => 0, 'error' => 'cURL init failed'];
+            }
+            $this->curlHandle = $handle;
+        } else {
+            curl_reset($this->curlHandle);
+        }
+
+        $options[CURLOPT_URL] = $url;
+        $options[CURLOPT_RETURNTRANSFER] = true;
+        curl_setopt_array($this->curlHandle, $options);
+
+        $execResult = curl_exec($this->curlHandle);
+        $response = is_string($execResult) ? $execResult : false;
+        $httpCode = (int) curl_getinfo($this->curlHandle, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($this->curlHandle);
+
+        return [
+            'response' => $response,
+            'httpCode' => $httpCode,
+            'error'    => $curlError,
+        ];
     }
 }
